@@ -33,7 +33,9 @@
     "typecheck": "tsc --noEmit",
     "generate": "openapi-typescript https://developer.parqet.com/api-spec/current.json -o src/generated/parqet.d.ts",
     "postinstall": "node scripts/postinstall.js",
-    "prepublishOnly": "bun run generate && bun run typecheck && bun run test && bun run build"
+    "prepublishOnly": "bun run generate && bun run typecheck && bun run test && bun run build",
+    "knip": "knip",
+    "depcruise": "depcruise src --config .dependency-cruiser.cjs"
   },
   "dependencies": {
     "commander": "^12.0.0",
@@ -41,6 +43,8 @@
   },
   "devDependencies": {
     "@types/bun": "latest",
+    "dependency-cruiser": "^18.9.1",
+    "knip": "^6.55.0",
     "openapi-typescript": "^7.13.0",
     "typescript": "^5.4.0"
   },
