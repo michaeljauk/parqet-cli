@@ -9,4 +9,4 @@ Do these steps with your next change here. Each step is small and can go into it
 5. Move knip and dependency-cruiser from warn mode to blocking in `.github/workflows/ci.yml`
    after two weeks in warn mode with fewer than 10 percent false positives.
 
-Note: `bun.lock` is committed and osv-scanner reads it. The workflows still run `bun install`. Switch them to `bun install --frozen-lockfile`, so that CI fails when the lockfile is out of date.
+Note: `bun.lock` is committed and osv-scanner reads it. The workflows run `bun install --frozen-lockfile`, so CI fails when the lockfile is out of date. Commit `bun.lock` with every dependency change.
