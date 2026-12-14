@@ -5,18 +5,58 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Same scanner versions and SHA-256 values as the shared workflow node-ci.yml. Update them together.
+  BETTERLEAKS_VERSION: 1.10.1
+  BETTERLEAKS_SHA256_X64: c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e
+  BETTERLEAKS_SHA256_ARM64: 62a63199f9f61a6b5e5a6f58f048493db20fbc8c770014f4d903a4d97886e1bf
+  OSV_SCANNER_VERSION: 2.7.1
+  OSV_SCANNER_SHA256_AMD64: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+  OSV_SCANNER_SHA256_ARM64: 983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81
+
 jobs:
   typecheck:
     name: Typecheck & Generate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - name: Record start time
+        run: echo "CI_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve diff base
+        id: base
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          if [ "$EVENT" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            base="origin/$BASE_REF"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base="$BEFORE"
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "Diff base: ${base:-<none, full scan>}"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
 
       - name: Install dependencies
+        id: install
         run: bun install
 
       - name: Generate types from OpenAPI spec
@@ -25,7 +65,7 @@ jobs:
       - name: Check for spec drift
         run: |
           if ! git diff --quiet src/generated/; then
-            echo "::warning::Generated types are out of date. Run 'pnpm generate' and commit."
+            echo "::warning::Generated types are out of date. Run 'bun run generate' and commit."
             git diff src/generated/
           fi
 
@@ -34,3 +74,70 @@ jobs:
 
       - name: Test
         run: bun test
+
+      # Warn mode: a finding shows as a failed step but does not fail the job.
+      - name: Dead code (knip, warn mode)
+        continue-on-error: true
+        run: bun run knip
+
+      - name: Module boundaries (dependency-cruiser, warn mode)
+        continue-on-error: true
+        run: bun run depcruise
+
+      - name: Install scanners
+        id: scanners
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -eu
+          case "$(uname -m)" in
+            x86_64) bl_arch=x64; bl_sum=$BETTERLEAKS_SHA256_X64; osv_arch=amd64; osv_sum=$OSV_SCANNER_SHA256_AMD64 ;;
+            aarch64|arm64) bl_arch=arm64; bl_sum=$BETTERLEAKS_SHA256_ARM64; osv_arch=arm64; osv_sum=$OSV_SCANNER_SHA256_ARM64 ;;
+            *) echo "Unsupported arch $(uname -m)"; exit 1 ;;
+          esac
+          bin="$RUNNER_TEMP/scanners"; mkdir -p "$bin"
+          tgz="$RUNNER_TEMP/betterleaks.tar.gz"
+          curl -fsSL -o "$tgz" "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_${bl_arch}.tar.gz"
+          echo "$bl_sum  $tgz" | sha256sum -c -
+          tar -xzf "$tgz" -C "$bin" betterleaks
+          curl -fsSL -o "$bin/osv-scanner" "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_${osv_arch}"
+          echo "$osv_sum  $bin/osv-scanner" | sha256sum -c -
+          chmod +x "$bin/betterleaks" "$bin/osv-scanner"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      # Exit codes: Betterleaks exits 2 on findings (set below) and 1 on a scan error; osv-scanner exits 1 on
+      # vulnerabilities and 127 to 129 on errors. Only findings are softened in warn mode; a broken scan always fails.
+      - name: Secret scan (Betterleaks)
+        if: ${{ !cancelled() && steps.scanners.outcome == 'success' }}
+        env:
+          BASE: ${{ steps.base.outputs.base }}
+          BLOCKING: "false"
+        run: |
+          if [ -n "$BASE" ]; then range="$BASE..HEAD"; else range="HEAD"; fi
+          rc=0; betterleaks git . --no-banner --redact=100 -v --exit-code=2 --log-opts="$range" || rc=$?
+          if [ "$rc" -eq 2 ]; then
+            if [ "$BLOCKING" = "true" ]; then echo "::error title=Betterleaks::Secret findings in $range."; exit 1; fi
+            echo "::warning title=Betterleaks (warn mode)::Secret findings in $range. See the step log."
+          elif [ "$rc" -ne 0 ]; then echo "::error title=Betterleaks::The scan failed (exit $rc)."; exit "$rc"; fi
+
+      - name: Dependency scan (osv-scanner)
+        if: ${{ !cancelled() && steps.scanners.outcome == 'success' }}
+        env:
+          BLOCKING: "false"
+        run: |
+          rc=0; osv-scanner scan source --recursive . || rc=$?
+          if [ "$rc" -eq 1 ]; then
+            if [ "$BLOCKING" = "true" ]; then echo "::error title=osv-scanner::Vulnerable dependencies found."; exit 1; fi
+            echo "::warning title=osv-scanner (warn mode)::Vulnerable dependencies found. See the step log."
+          elif [ "$rc" -ne 0 ]; then echo "::error title=osv-scanner::The scan failed (exit $rc)."; exit "$rc"; fi
+
+      - name: CI duration against budget
+        if: ${{ always() }}
+        env:
+          BUDGET: "5"
+        run: |
+          secs=$(( $(date +%s) - CI_STARTED_AT ))
+          mins=$(awk -v s="$secs" 'BEGIN { printf "%.1f", s / 60 }')
+          echo "CI duration: ${mins} min (budget ${BUDGET} min)" >> "$GITHUB_STEP_SUMMARY"
+          if awk -v s="$secs" -v b="$BUDGET" 'BEGIN { exit !(s > b * 60) }'; then
+            echo "::warning title=CI budget::This run took ${mins} min, budget is ${BUDGET} min."
+          fi
