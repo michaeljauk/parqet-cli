@@ -9,4 +9,4 @@ Do these steps with your next change here. Each step is small and can go into it
 5. Move knip and dependency-cruiser from warn mode to blocking in `.github/workflows/ci.yml`
    after two weeks in warn mode with fewer than 10 percent false positives.
 
-Note: `pnpm-lock.yaml` is a leftover from April 2026 and no workflow uses it. CI installs with Bun and no Bun lockfile is committed. Remove the file, or commit `bun.lock` and install with `--frozen-lockfile`.
+Note: `bun.lock` is committed and osv-scanner reads it. The workflows still run `bun install`. Switch them to `bun install --frozen-lockfile`, so that CI fails when the lockfile is out of date.
