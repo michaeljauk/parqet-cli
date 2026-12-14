@@ -57,7 +57,7 @@ jobs:
 
       - name: Install dependencies
         id: install
-        run: bun install
+        run: bun install --frozen-lockfile
 
       - name: Generate types from OpenAPI spec
         run: bun run generate
